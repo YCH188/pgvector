@@ -33,6 +33,7 @@
 int			ivfflat_probes;
 int			ivfflat_iterative_scan;
 int			ivfflat_max_probes;
+int			ivfflat_gpu_batch_size = 4096;
 static relopt_kind ivfflat_relopt_kind;
 
 static const struct config_enum_entry ivfflat_iterative_scan_options[] = {
@@ -40,6 +41,17 @@ static const struct config_enum_entry ivfflat_iterative_scan_options[] = {
 	{"relaxed_order", IVFFLAT_ITERATIVE_SCAN_RELAXED, false},
 	{NULL, 0, false}
 };
+
+/*
+ * Assign hook for ivfflat.gpu_batch_size: propagate the new value to the
+ * GPU distance module so distance_gpu_float_terms / distance_gpu_float_argmin
+ * pick it up without re-reading the GUC variable directly.
+ */
+static void
+assign_gpu_batch_size(int newval, void *extra)
+{
+	distance_gpu_set_batch_size(newval);
+}
 
 /*
  * Initialize index options and variables
@@ -63,6 +75,19 @@ IvfflatInit(void)
 	DefineCustomIntVariable("ivfflat.max_probes", "Sets the max number of probes for iterative scans",
 							NULL, &ivfflat_max_probes,
 							IVFFLAT_MAX_LISTS, IVFFLAT_MIN_LISTS, IVFFLAT_MAX_LISTS, PGC_USERSET, 0, NULL, NULL, NULL);
+
+	/*
+	 * GPU distance computation batch size. Larger batches amortize kernel
+	 * launch overhead but use more device and host memory; the build
+	 * shrinks it further to fit the device memory budget.
+	 */
+	DefineCustomIntVariable("ivfflat.gpu_batch_size",
+							"Sets the batch size for GPU distance computation",
+							"Number of vectors per GPU batch during index build. "
+							"Valid range is 1..65536.",
+							&ivfflat_gpu_batch_size,
+							4096, 1, 65536,
+							PGC_USERSET, 0, NULL, assign_gpu_batch_size, NULL);
 
 	MarkGUCPrefixReserved("ivfflat");
 }
