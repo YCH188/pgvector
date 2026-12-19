@@ -2,6 +2,7 @@
 
 #include "access/genam.h"
 #include "access/generic_xlog.h"
+#include "access/parallel.h"
 #include "fmgr.h"
 #include "halfutils.h"
 #include "halfvec.h"
@@ -121,16 +122,52 @@ IvfflatNormVectors(const IvfflatTypeInfo * typeInfo, Oid collation, VectorArray 
 
 /*
  * Check memory usage
+ *
+ * gpuMemory is the additional host memory used for CPU <-> GPU interaction
+ * (staging matrices, batch buffers, and the host distance matrix) when CUDA
+ * acceleration is active. It is zero for CPU-only builds.
  */
 void
-IvfflatCheckMemoryUsage(Size totalSize)
+IvfflatCheckMemoryUsage(Size totalSize, Size gpuMemory)
 {
 	/* Add one to error message to ceil */
+	totalSize = add_size(totalSize, gpuMemory);
+
 	if (totalSize / 1024 > (Size) maintenance_work_mem)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("memory required is %zu MB, maintenance_work_mem is %d MB",
 						totalSize / (1024 * 1024) + 1, maintenance_work_mem / 1024)));
+}
+
+/*
+ * Whether IVFFlat can use the GPU for the build's two GPU stages (the
+ * Elkan k-means distance matrix and the tuple assignment batches).
+ *
+ * Both stages share the same eligibility: vector (float32) uses the
+ * FP32 GEMM path, halfvec keeps its native half bits end to end and
+ * uses the FP16 tensor core path, and types without a float / half
+ * element array (bit, sparsevec) have no GEMM path at all. The metric
+ * for each stage (squared L2 / angular for k-means, squared L2 /
+ * negative inner product for assign) is derived where it is used, so
+ * it does not gate anything here.
+ */
+bool
+IvfflatUseGpu(Relation index)
+{
+	Size		elemSize = IvfflatGetTypeInfo(index)->elemSize;
+
+	/* No GEMM path for types without a float / half element array */
+	if (elemSize != sizeof(float) && elemSize != sizeof(half))
+		return false;
+
+	if (!distance_gpu_available())
+		return false;
+
+	if (distance_gpu_device() == NULL)
+		return false;
+
+	return true;
 }
 
 /*
@@ -418,6 +455,7 @@ IvfflatGetTypeInfo(Relation index)
 	{
 		static const IvfflatTypeInfo typeInfo = {
 			.maxDimensions = IVFFLAT_MAX_DIM,
+			.elemSize = sizeof(float),
 			.dimensions = vector_dims,
 			.normalize = l2_normalize,
 			.itemSize = VectorItemSize,
@@ -437,6 +475,7 @@ ivfflat_halfvec_support(PG_FUNCTION_ARGS)
 {
 	static const IvfflatTypeInfo typeInfo = {
 		.maxDimensions = IVFFLAT_MAX_DIM * 2,
+		.elemSize = sizeof(half),
 		.dimensions = halfvec_vector_dims,
 		.normalize = halfvec_l2_normalize,
 		.itemSize = HalfvecItemSize,
@@ -453,6 +492,7 @@ ivfflat_bit_support(PG_FUNCTION_ARGS)
 {
 	static const IvfflatTypeInfo typeInfo = {
 		.maxDimensions = IVFFLAT_MAX_DIM * 32,
+		.elemSize = 0,
 		.dimensions = bitlength,
 		.normalize = NULL,
 		.itemSize = BitItemSize,

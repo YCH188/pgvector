@@ -14,6 +14,7 @@
 #include "utils/sampling.h"
 #include "utils/tuplesort.h"
 #include "vector.h"
+#include "distancegpu.h"
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -97,6 +98,7 @@ typedef Pointer Item;
 extern int	ivfflat_probes;
 extern int	ivfflat_iterative_scan;
 extern int	ivfflat_max_probes;
+extern int	ivfflat_gpu_batch_size;
 
 typedef enum IvfflatIterativeScanMode
 {
@@ -175,6 +177,7 @@ typedef struct IvfflatLeader
 typedef struct IvfflatTypeInfo
 {
 	int			maxDimensions;
+	Size		elemSize;
 	Datum		(*dimensions) (PG_FUNCTION_ARGS);
 	Datum		(*normalize) (PG_FUNCTION_ARGS);
 	Size		(*itemSize) (int dimensions);
@@ -222,15 +225,30 @@ typedef struct IvfflatBuildState
 	ReservoirStateData rstate;
 	double		samplerows;
 	double		rowstoskip;
+	char	   *sampleBlockMap;	/* sampled blocks (sequential-scan sampling) */
 
 	/* Sorting */
 	Tuplesortstate *sortstate;
 	TupleDesc	sortdesc;
 	TupleTableSlot *slot;
 
+	/* Bucket spool (serial GPU builds; replaces the tuplesort) */
+	struct IvfflatBucketSpool *spool;
+
 	/* Memory */
 	Size		memoryUsed;
 	MemoryContext tmpCtx;
+
+	/* GPU batch assignment (CUDA) */
+	bool		gpuAssign;
+	int			batchCount;
+	float	   *batchFloats;	/* float sample matrix (vector, FP32 path) */
+	uint16	   *batchHalfs;		/* native half sample matrix (halfvec, FP16 path) */
+	ItemPointerData *batchTids;
+	int		   *batchClosest;	/* closest center per batch vector (GPU argmin) */
+	float	   *batchDist;		/* minimum assign distance per batch vector */
+	float	   *centerFloats;	/* float center matrix (vector, FP32 path) */
+	uint16	   *centerHalfs;	/* native half center matrix (halfvec, FP16 path) */
 
 	/* Parallel builds */
 	IvfflatLeader *ivfleader;
@@ -337,7 +355,7 @@ FmgrInfo   *IvfflatOptionalProcInfo(Relation index, uint16 procnum);
 Datum		IvfflatNormValue(const IvfflatTypeInfo * typeInfo, Oid collation, Datum value);
 bool		IvfflatCheckNorm(FmgrInfo *procinfo, Oid collation, Datum value);
 void		IvfflatNormVectors(const IvfflatTypeInfo * typeInfo, Oid collation, VectorArray arr, MemoryContext tmpCtx);
-void		IvfflatCheckMemoryUsage(Size totalSize);
+void		IvfflatCheckMemoryUsage(Size totalSize, Size gpuMemory);
 int			IvfflatGetLists(Relation index);
 void		IvfflatGetMetaPageInfo(Relation index, int *lists, int *dimensions);
 void		IvfflatUpdateList(Relation index, ListInfo listInfo, BlockNumber insertPage, BlockNumber originalInsertPage, BlockNumber startPage, ForkNumber forkNum);
@@ -350,6 +368,7 @@ void		IvfflatInit(void);
 void		IvfflatCheckDim(int expected, const IvfflatTypeInfo * typeInfo, Oid collation, Datum value);
 const		IvfflatTypeInfo *IvfflatGetTypeInfo(Relation index);
 PGDLLEXPORT void IvfflatParallelBuildMain(dsm_segment *seg, shm_toc *toc);
+bool		IvfflatUseGpu(Relation index);
 
 /* Index access methods */
 IndexBuildResult *ivfflatbuild(Relation heap, Relation index, IndexInfo *indexInfo);

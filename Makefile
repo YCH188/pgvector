@@ -32,6 +32,35 @@ ifeq ($(shell uname -m), riscv64)
 	OPTFLAGS =
 endif
 
+# Optional CUDA acceleration for index building distance computation.
+NVCC := $(shell command -v nvcc 2>/dev/null)
+ifeq ($(strip $(NVCC)),)
+ifneq ($(strip $(CUDA_HOME)),)
+	NVCC := $(CUDA_HOME)/bin/nvcc
+else
+	NVCC := $(firstword $(wildcard /usr/local/cuda/bin/nvcc))
+endif
+endif
+
+ifneq ($(strip $(NVCC)),)
+	ifeq ($(shell test -x "$(NVCC)" && echo yes),yes)
+		CUDA_HOME := $(patsubst %/bin/nvcc,%,$(NVCC))
+		CUDA_LIBDIR := $(CUDA_HOME)/lib64
+		ifeq ($(wildcard $(CUDA_LIBDIR)/libcudart.so $(CUDA_LIBDIR)/libcublas.so),)
+			NVCC :=
+		endif
+	else
+		NVCC :=
+	endif
+endif
+
+ifneq ($(strip $(NVCC)),)
+	OBJS += src/distancegpu.o
+	SHLIB_LINK += -L$(CUDA_LIBDIR) -Wl,-rpath,$(CUDA_LIBDIR) -lcudart -lcublas
+else
+	OBJS += src/distancegpu_cpu.o
+endif
+
 # For auto-vectorization:
 # - GCC (needs -ftree-vectorize OR -O3) - https://gcc.gnu.org/projects/tree-ssa/vectorization.html
 # - Clang (could use pragma instead) - https://llvm.org/docs/Vectorizers.html
@@ -44,6 +73,11 @@ PG_CFLAGS += $(OPTFLAGS) -ftree-vectorize -fassociative-math -fno-signed-zeros -
 # PG_CFLAGS += -Rpass=loop-vectorize -Rpass-analysis=loop-vectorize
 
 all: sql/$(EXTENSION)--$(EXTVERSION).sql
+
+ifneq ($(strip $(NVCC)),)
+src/distancegpu.o: src/distancegpu.cu src/distancegpu.h
+	$(NVCC) -O2 -std=c++14 -Xcompiler -fPIC -c $< -o $@
+endif
 
 sql/$(EXTENSION)--$(EXTVERSION).sql: sql/$(EXTENSION).sql
 	cp $< $@
